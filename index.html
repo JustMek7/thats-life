@@ -644,7 +644,7 @@
       <div class="flex items-center justify-between gap-2">
         <div>
           <h1 class="text-xl sm:text-2xl font-extrabold text-white">ระบบแอดมิน</h1>
-          <p class="text-xs sm:text-sm text-slate-200">ตรวจสอบจำนวนผู้ใช้งานและซ่อนความคิดเห็นที่ไม่เหมาะสม</p>
+          <p class="text-xs sm:text-sm text-slate-200">ตรวจสอบสถิติและจัดการความคิดเห็น</p>
         </div>
         <button
           type="button"
@@ -730,7 +730,7 @@
             onchange="renderAdminModerationList()"
             class="flex-1 px-3 py-2 text-sm input-indigo"
           >
-            <option value="all">ทุกไพ่ (ไพ่ที่ 1 - 9)</option>
+            <option value="all">ทุกไพ่ (ไพ่ที่ 1 - 12)</option>
             <option value="1">ไพ่ที่ 1</option>
             <option value="2">ไพ่ที่ 2</option>
             <option value="3">ไพ่ที่ 3</option>
@@ -756,6 +756,18 @@
           </select>
         </div>
 
+        <div class="flex items-center justify-between gap-2">
+          <span id="adminSelectedCommentsCount" class="text-sm text-slate-200">เลือกแล้ว 0 รายการ</span>
+          <button
+            id="adminDeleteSelectedBtn"
+            type="button"
+            onclick="deleteSelectedCommentsByAdmin()"
+            disabled
+            class="px-3 py-1.5 rounded-xl bg-rose-700/85 hover:bg-rose-600 text-white text-xs sm:text-sm font-bold disabled:opacity-45 disabled:cursor-not-allowed cursor-pointer"
+          >
+            ลบรายการที่เลือก
+          </button>
+        </div>
         <div id="adminModerationList" class="space-y-2.5 max-h-80 overflow-y-auto pr-0.5"></div>
       </div>
     </div>
@@ -814,6 +826,7 @@
     let audioCtx = null;
     let roomPollTimer = null;
     let activeAdminTab = 'overview';
+    const selectedAdminCommentKeys = new Set();
 
     function getClientId() {
       try {
@@ -1780,7 +1793,7 @@
       const replay = document.getElementById('summaryReplayBtn');
       if (replay) replay.classList.toggle('hidden', appState.mode === 'room');
       renderSummary();
-      switchView('summary');
+      if (appState.view !== 'summary') switchView('summary');
     }
 
     function toggleSummaryCard(cardId) {
@@ -2071,6 +2084,60 @@
       }
     }
 
+    function adminCommentKey(cardId, commentId) {
+      return Number(cardId) + ':' + String(commentId);
+    }
+
+    function toggleAdminCommentSelection(checkbox) {
+      if (!appState.adminUnlocked || !checkbox) return;
+      const cardId = Number(checkbox.dataset.cardId);
+      const commentId = checkbox.dataset.commentId;
+      const key = adminCommentKey(cardId, commentId);
+      if (checkbox.checked) selectedAdminCommentKeys.add(key);
+      else selectedAdminCommentKeys.delete(key);
+      updateAdminCommentSelectionUI();
+    }
+
+    function updateAdminCommentSelectionUI() {
+      const count = selectedAdminCommentKeys.size;
+      const countEl = document.getElementById('adminSelectedCommentsCount');
+      const deleteBtn = document.getElementById('adminDeleteSelectedBtn');
+      if (countEl) countEl.textContent = `เลือกแล้ว ${count} รายการ`;
+      if (deleteBtn) deleteBtn.disabled = !appState.adminUnlocked || count === 0;
+    }
+
+    function deleteSelectedCommentsByAdmin() {
+      if (!appState.adminUnlocked || selectedAdminCommentKeys.size === 0) return;
+      const count = selectedAdminCommentKeys.size;
+      if (!window.confirm(`ยืนยันลบความคิดเห็นที่เลือก ${count} รายการอย่างถาวรหรือไม่?`)) return;
+
+      const deletedKeys = Array.from(selectedAdminCommentKeys);
+      let deletedCount = 0;
+      for (let i = 1; i <= LIFE_CARDS.length; i++) {
+        const key = 'card_' + i;
+        const list = Array.isArray(appState.commentsByCard[key]) ? appState.commentsByCard[key] : [];
+        const remaining = list.filter((comment) => {
+          const shouldDelete = comment && selectedAdminCommentKeys.has(adminCommentKey(i, comment.id));
+          if (shouldDelete) deletedCount += 1;
+          return !shouldDelete;
+        });
+        appState.commentsByCard[key] = remaining;
+      }
+
+      selectedAdminCommentKeys.clear();
+      if (deletedCount > 0) {
+        saveCommentsMap();
+        broadcastSync({
+          type: 'comments_deleted',
+          keys: deletedKeys
+        });
+        if (appState.currentCard) renderCommentsForCard(appState.currentCard);
+        refreshAdminOverviewStats();
+      }
+      renderAdminModerationList();
+      playTone(420, 0.06, 'triangle', 0.045);
+    }
+
     function renderAdminModerationList() {
       const container = document.getElementById('adminModerationList');
       if (!container) return;
@@ -2101,6 +2168,7 @@
       }
 
       allItems.sort((a, b) => (Number(b.comment.createdAt) || 0) - (Number(a.comment.createdAt) || 0));
+      updateAdminCommentSelectionUI();
 
       if (allItems.length === 0) {
         container.innerHTML = `
@@ -2122,6 +2190,7 @@
           const actionClass = isHidden
             ? 'px-3 py-1 rounded-xl bg-emerald-700/85 hover:bg-emerald-600 text-white text-xs font-bold cursor-pointer'
             : 'px-3 py-1 rounded-xl bg-amber-700/85 hover:bg-amber-600 text-white text-xs font-bold cursor-pointer';
+          const selected = selectedAdminCommentKeys.has(adminCommentKey(cardId, comment.id));
 
           return `
             <div class="p-3 rounded-2xl bg-[#2a2459]/95 border border-[#5d55a1] space-y-2">
@@ -2129,7 +2198,19 @@
                 <span class="text-xs sm:text-sm font-bold text-amber-200">
                   ไพ่ที่ ${cardId} · ${escapeHtml(cardTitle)}
                 </span>
-                ${statusBadge}
+                <div class="flex items-center gap-2">
+                  ${statusBadge}
+                  <label class="inline-flex items-center gap-1 text-xs text-slate-200 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      data-card-id="${cardId}"
+                      data-comment-id="${escapeHtml(comment.id)}"
+                      onchange="toggleAdminCommentSelection(this)"
+                      ${selected ? 'checked' : ''}
+                    />
+                    เลือก
+                  </label>
+                </div>
               </div>
 
               <p class="text-sm text-white leading-relaxed break-words">
@@ -2175,6 +2256,22 @@
             if (!msg || typeof msg !== 'object') return;
             if (msg.type === 'comments_updated' && msg.commentsByCard) {
               appState.commentsByCard = mergeCommentsMaps(appState.commentsByCard, msg.commentsByCard);
+              safeWriteStorage(STORAGE_KEYS.COMMENTS, appState.commentsByCard);
+              if (appState.view === 'card' && appState.currentCard) {
+                renderCommentsForCard(appState.currentCard);
+              }
+              if (appState.adminUnlocked) {
+                refreshAdminOverviewStats();
+                if (activeAdminTab === 'moderation') renderAdminModerationList();
+              }
+            } else if (msg.type === 'comments_deleted' && Array.isArray(msg.keys)) {
+              for (let i = 1; i <= LIFE_CARDS.length; i++) {
+                const key = 'card_' + i;
+                const list = Array.isArray(appState.commentsByCard[key]) ? appState.commentsByCard[key] : [];
+                appState.commentsByCard[key] = list.filter(
+                  (comment) => !comment || !msg.keys.includes(adminCommentKey(i, comment.id))
+                );
+              }
               safeWriteStorage(STORAGE_KEYS.COMMENTS, appState.commentsByCard);
               if (appState.view === 'card' && appState.currentCard) {
                 renderCommentsForCard(appState.currentCard);
