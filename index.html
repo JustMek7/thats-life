@@ -413,9 +413,12 @@
           </div>
         </div>
 
-        <div class="px-4 py-2.5 rounded-2xl bg-[#292456]/95 border border-[#5d55a1] flex items-center justify-between gap-2 text-sm sm:text-base">
-          <span id="roomMemberCountText" class="font-bold text-white">ผู้เข้าร่วม 1 คน</span>
-          <span id="roomRoleBadge" class="font-semibold text-amber-200">หัวหน้าห้อง</span>
+        <div class="px-4 py-3 rounded-2xl bg-[#292456]/95 border border-[#5d55a1] space-y-2 text-sm sm:text-base">
+          <div class="flex items-center justify-between gap-2">
+            <span id="roomMemberCountText" class="font-bold text-white">ผู้เข้าร่วม 1 คน</span>
+            <span id="roomRoleBadge" class="font-semibold text-amber-200">หัวหน้าห้อง</span>
+          </div>
+          <ol id="roomMemberList" class="space-y-1 text-white font-semibold"></ol>
         </div>
 
         <p id="roomStartHint" class="text-center text-sm text-slate-200/90">
@@ -482,7 +485,7 @@
 
         <button
           type="button"
-          onclick="goHome()"
+          onclick="exitGame()"
           class="w-full py-2.5 px-5 btn-dashed-indigo text-sm sm:text-base font-semibold cursor-pointer"
         >
           กลับหน้าหลัก
@@ -556,7 +559,7 @@
 
         <button
           type="button"
-          onclick="goHome()"
+          onclick="exitGame()"
           class="w-full py-2.5 px-5 btn-dashed-indigo text-sm sm:text-base font-semibold cursor-pointer"
         >
           กลับหน้าหลัก
@@ -892,7 +895,7 @@
     async function roomCreate(code, room) {
       const cur = await roomGet(code);
       if (cur === undefined) return 'error';
-      if (cur && roomActivity(cur) > Date.now() - ROOM_TTL) return 'taken';
+      if (cur && !cur.ended && roomActivity(cur) > Date.now() - ROOM_TTL) return 'taken';
       if (cur) await archiveRoomData(cur);
       if (!USE_REMOTE) {
         const map = getLocalRoomsMap();
@@ -1265,7 +1268,7 @@
         showNotice('เชื่อมต่อเซิร์ฟเวอร์ไม่ได้ กรุณาลองใหม่อีกครั้ง');
         return;
       }
-      if (!room || roomActivity(room) < Date.now() - ROOM_TTL) {
+      if (!room || room.ended || roomActivity(room) < Date.now() - ROOM_TTL) {
         showNotice('ไม่พบห้องหมายเลขนี้ กรุณาตรวจสอบรหัสห้องอีกครั้ง');
         playTone(260, 0.1, 'sawtooth', 0.04);
         return;
@@ -1292,7 +1295,11 @@
       }
 
       appState.memberCount = Math.max(1, active.length);
-      appState.memberNames = active.map((id) => (room.members[id] && room.members[id].name) || 'ผู้เล่น');
+      const ordered = [room.hostId].concat(active.filter((id) => id !== room.hostId)).filter((id) => active.includes(id));
+      appState.memberList = ordered.map((id, i) => ({
+        name: (room.members[id] && room.members[id].name) || 'ผู้เล่น',
+        isHost: i === 0 && id === room.hostId
+      }));
       appState.roomRole = room.hostId === me ? 'host' : 'member';
       appState.roomStarted = Boolean(room.started);
       appState.drawnIds = Array.isArray(room.drawnIds) ? room.drawnIds.slice() : [];
@@ -1336,9 +1343,12 @@
       const isHost = appState.roomRole === 'host';
 
       if (codeEl) codeEl.textContent = appState.roomCode || '0000';
-      if (countEl) {
-        const names = (appState.memberNames || []).join(', ');
-        countEl.textContent = `ผู้เข้าร่วม ${appState.memberCount} คน` + (names ? `: ${names}` : '');
+      if (countEl) countEl.textContent = `ผู้เข้าร่วม ${appState.memberCount} คน`;
+      const listEl = document.getElementById('roomMemberList');
+      if (listEl) {
+        listEl.innerHTML = (appState.memberList || [])
+          .map((m, i) => `<li>${i + 1}. ${escapeHtml(m.name)}${m.isHost ? ' (หัวหน้าห้อง)' : ''}</li>`)
+          .join('');
       }
       if (roleEl) roleEl.textContent = isHost ? 'หัวหน้าห้อง' : 'ผู้เข้าร่วม';
 
@@ -1396,17 +1406,37 @@
       return LIFE_CARDS.find((c) => c.id === id) || null;
     }
 
+    function exitGame() {
+      if (appState.mode === 'room' && appState.roomCode) leaveRoomClean();
+      else goHome();
+    }
+
     async function leaveRoomClean() {
       const code = appState.roomCode;
-      if (code) {
+      if (!code) {
+        goHome();
+        return;
+      }
+      // หัวหน้าห้องออก = เกมจบทันทีสำหรับทุกคน
+      if (appState.roomRole === 'host') {
+        const ok = window.confirm('⚠️ ถ้าหัวหน้าห้องออก เกมจะจบทันทีสำหรับผู้เล่นทุกคน\n\nต้องการออกและจบเกมหรือไม่?');
+        if (!ok) return;
         const room = await roomGet(code);
         if (room) {
-          const others = getActiveMembers(room).filter((id) => id !== appState.clientId);
-          await roomPatch(code, { ['members/' + appState.clientId]: null });
-          if (others.length === 0) {
-            await archiveRoomData(room);
-            await roomRemove(code);
-          }
+          await roomPatch(code, { ended: true, endedAt: Date.now(), updatedAt: Date.now() });
+          await archiveRoomData(room);
+          setTimeout(() => roomRemove(code), 6000); // รอให้ทุกเครื่องเห็นสถานะ "จบเกม" ก่อน
+        }
+        goHome();
+        return;
+      }
+      const room = await roomGet(code);
+      if (room) {
+        const others = getActiveMembers(room).filter((id) => id !== appState.clientId);
+        await roomPatch(code, { ['members/' + appState.clientId]: null });
+        if (others.length === 0) {
+          await archiveRoomData(room);
+          await roomRemove(code);
         }
       }
       goHome();
@@ -1419,9 +1449,9 @@
       try {
         const room = await roomGet(code);
         if (room === undefined || code !== appState.roomCode) return;
-        if (room === null) {
-          showNotice('ห้องนี้ถูกปิดแล้ว');
+        if (room === null || room.ended) {
           goHome();
+          showNotice(room && room.ended ? 'หัวหน้าห้องออกจากเกมแล้ว เกมจบทันที' : 'ห้องนี้ถูกปิดแล้ว');
           return;
         }
         const me = appState.clientId;
