@@ -6,6 +6,34 @@
   <title>เจองี้ ทำไง? - THAT'S Life โจทย์ชีวิต</title>
   <!-- โหลด Tailwind CSS สำหรับจัดวางเลย์เอาต์แบบยืดหยุ่น -->
   <script src="https://cdn.tailwindcss.com"></script>
+  <script type="module">
+    import { initializeApp } from 'https://www.gstatic.com/firebasejs/10.14.1/firebase-app.js';
+    import {
+      getIdToken,
+      indexedDBLocalPersistence,
+      initializeAuth,
+      onAuthStateChanged,
+      signInAnonymously
+    } from 'https://www.gstatic.com/firebasejs/10.14.1/firebase-auth.js';
+
+    window.cardGameAuth = {
+      async initialize(config) {
+        const auth = initializeAuth(initializeApp(config), { persistence: indexedDBLocalPersistence });
+        const restoredUser = await new Promise((resolve, reject) => {
+          let unsubscribe;
+          unsubscribe = onAuthStateChanged(auth, (user) => {
+            if (unsubscribe) unsubscribe();
+            resolve(user);
+          }, reject);
+        });
+        const user = restoredUser || (await signInAnonymously(auth)).user;
+        return {
+          uid: user.uid,
+          getIdToken: () => getIdToken(auth.currentUser)
+        };
+      }
+    };
+  </script>
   <!-- โหลดฟอนต์ลายมือ Itim และ Mali สำหรับการใช้งานบน iPad และเบราว์เซอร์ทั่วไป -->
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
@@ -291,6 +319,14 @@
   </style>
 </head>
 <body class="min-h-screen flex flex-col justify-between text-base sm:text-lg">
+  <div id="startupOverlay" class="fixed inset-0 z-50 bg-[#141124] flex items-center justify-center p-5">
+    <div class="panel-indigo w-full max-w-md p-5 text-center space-y-3">
+      <h1 class="text-xl font-bold text-white">กำลังเชื่อมต่อฐานข้อมูล</h1>
+      <p id="startupMessage" class="text-sm text-slate-200" role="status" aria-live="polite">
+        กรุณารอสักครู่
+      </p>
+    </div>
+  </div>
   <!-- แถบควบคุมด้านบน: ปุ่มแอดมินซ้ายบน และปุ่มเปิด/ปิดเสียงขวาบน (ปุ่มเดียวที่มีอิโมจิ) -->
   <header class="w-full max-w-3xl mx-auto px-4 pt-4 pb-1 flex items-center justify-between gap-3">
     <div>
@@ -741,21 +777,20 @@
 
     const ADMIN_PASSCODE = 'lpk2569';
     // ใส่ URL ของ Firebase Realtime Database ที่นี่ เช่น 'https://xxxx-default-rtdb.asia-southeast1.firebasedatabase.app'
-    // ถ้าเว้นว่างไว้ ห้องจะทำงานได้เฉพาะในเบราว์เซอร์เครื่องเดียวกัน (ใช้ทดสอบ)
     const FIREBASE_DB_URL = 'https://thats-life-41ff8-default-rtdb.asia-southeast1.firebasedatabase.app';
-    const USE_REMOTE = !!FIREBASE_DB_URL;
-    // หมายเหตุ: COMMENTS / SOLO_GAME / STATS / KNOWN_USERS / SOLO_SYNCED เป็นคีย์เก่า ใช้เพื่อย้ายข้อมูลขึ้น database แล้วลบทิ้งเท่านั้น
-    // ปัจจุบันเก็บในเครื่องแค่ CLIENT_ID (รหัสประจำเครื่อง) และ SOUND (ตั้งค่าเสียง)
-    const STORAGE_KEYS = {
-      ROOMS: 'thats_life_rooms_v2',
+    const FIREBASE_API_KEY = 'PASTE_FIREBASE_WEB_API_KEY_HERE';
+    const FIREBASE_AUTH_DOMAIN = 'thats-life-41ff8.firebaseapp.com';
+    const FIREBASE_PROJECT_ID = 'thats-life-41ff8';
+    const LEGACY_STORAGE_KEYS = {
       COMMENTS: 'thats_life_comments_v2',
       SOLO_GAME: 'thats_life_solo_game_v1',
-      ARCHIVE: 'thats_life_archive_v1',
       STATS: 'thats_life_stats_v2',
       CLIENT_ID: 'thats_life_client_id_v2',
       KNOWN_USERS: 'thats_life_known_users_v2',
       SOUND: 'thats_life_sound_v2',
-      SOLO_SYNCED: 'thats_life_solo_synced_v1'
+      SOLO_SYNCED: 'thats_life_solo_synced_v1',
+      ROOMS: 'thats_life_rooms_v2',
+      ARCHIVE: 'thats_life_archive_v1'
     };
     const CHANNEL_NAME = 'thats_life_sync_channel_v2';
 
@@ -780,44 +815,21 @@
     // =========================================================================
     // 3. ระบบจัดเก็บข้อมูลปลอดภัย (iPad Safari safe) & เสียง UI
     // =========================================================================
-    let memoryFallback = {};
     let bcChannel = null;
     let audioCtx = null;
     let roomPollTimer = null;
     let activeAdminTab = 'overview';
+    let firebaseAuth = null;
     const selectedAdminCommentKeys = new Set();
 
     function getClientId() {
-      try {
-        let id = window.localStorage.getItem(STORAGE_KEYS.CLIENT_ID);
-        if (!id) {
-          id = 'c_' + Math.random().toString(36).slice(2, 10) + '_' + Date.now().toString(36);
-          window.localStorage.setItem(STORAGE_KEYS.CLIENT_ID, id);
-        }
-        return id;
-      } catch (err) {
-        if (!memoryFallback[STORAGE_KEYS.CLIENT_ID]) {
-          memoryFallback[STORAGE_KEYS.CLIENT_ID] = 'c_' + Math.random().toString(36).slice(2, 10);
-        }
-        return memoryFallback[STORAGE_KEYS.CLIENT_ID];
-      }
+      return firebaseAuth && firebaseAuth.currentUser ? firebaseAuth.currentUser.uid : '';
     }
 
-    function safeReadStorage(key) {
-      try {
-        const raw = window.localStorage.getItem(key);
-        return raw ? JSON.parse(raw) : null;
-      } catch (err) {
-        return memoryFallback[key] !== undefined ? memoryFallback[key] : null;
-      }
-    }
-
-    function safeWriteStorage(key, value) {
-      try {
-        window.localStorage.setItem(key, JSON.stringify(value));
-      } catch (err) {
-        memoryFallback[key] = value;
-      }
+    // Read-only compatibility helper for importing data saved by older versions.
+    function readLegacyStorage(key) {
+      const raw = window.localStorage.getItem(key);
+      return raw ? JSON.parse(raw) : null;
     }
 
     function broadcastSync(payload) {
@@ -828,11 +840,36 @@
       } catch (err) {}
     }
 
-    // ---------- ชั้นเก็บข้อมูลห้อง (Firebase REST หรือ localStorage) ----------
-    function fetchT(url, opts) {
+    // All Realtime Database requests carry the current anonymous-auth ID token.
+    async function fetchT(url, opts, timeoutMs = 8000) {
+      if (!firebaseAuth || !firebaseAuth.currentUser) {
+        throw new Error('Firebase authentication is not ready');
+      }
+      const token = await firebaseAuth.currentUser.getIdToken();
+      const requestUrl = new URL(url, window.location.href);
+      requestUrl.searchParams.set('auth', token);
       const ctrl = new AbortController();
-      const timer = setTimeout(() => ctrl.abort(), 8000);
-      return fetch(url, Object.assign({ signal: ctrl.signal }, opts)).finally(() => clearTimeout(timer));
+      const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+      return fetch(requestUrl.toString(), Object.assign({ signal: ctrl.signal }, opts))
+        .finally(() => clearTimeout(timer));
+    }
+
+    async function initializeFirebaseAuth() {
+      if (!window.cardGameAuth || !window.cardGameAuth.initialize) {
+        throw new Error('โหลด Firebase Authentication SDK ไม่สำเร็จ');
+      }
+      if (!FIREBASE_API_KEY || FIREBASE_API_KEY === 'PASTE_FIREBASE_WEB_API_KEY_HERE') {
+        throw new Error('กรุณาใส่ Firebase Web API key ใน FIREBASE_API_KEY');
+      }
+
+      firebaseAuth = await window.cardGameAuth.initialize({
+        apiKey: FIREBASE_API_KEY,
+        authDomain: FIREBASE_AUTH_DOMAIN,
+        databaseURL: FIREBASE_DB_URL,
+        projectId: FIREBASE_PROJECT_ID
+      });
+      appState.clientId = firebaseAuth.uid;
+      await firebaseAuth.getIdToken();
     }
 
     function dbUrl(code) {
@@ -856,7 +893,6 @@
 
     // คืน object = พบห้อง, null = ไม่มีห้อง, undefined = เชื่อมต่อไม่ได้
     async function roomGet(code) {
-      if (!USE_REMOTE) return getLocalRoomsMap()[code] || null;
       try {
         const res = await fetchT(dbUrl(code), { cache: 'no-store' });
         if (!res.ok) return undefined;
@@ -868,14 +904,6 @@
 
     // แก้เฉพาะฟิลด์ที่ระบุ (key แบบ 'members/ID/seen' ได้) จึงไม่เขียนทับข้อมูลของคนอื่น
     async function roomPatch(code, patch, keepalive) {
-      if (!USE_REMOTE) {
-        const map = getLocalRoomsMap();
-        if (!map[code]) return;
-        applyPatch(map[code], patch);
-        saveLocalRoomsMap(map);
-        broadcastSync({ type: 'room_updated', code });
-        return;
-      }
       try {
         await fetchT(dbUrl(code), {
           method: 'PATCH',
@@ -887,12 +915,6 @@
     }
 
     async function roomRemove(code) {
-      if (!USE_REMOTE) {
-        const map = getLocalRoomsMap();
-        delete map[code];
-        saveLocalRoomsMap(map);
-        return;
-      }
       try { await fetchT(dbUrl(code), { method: 'DELETE' }); } catch (err) {}
     }
 
@@ -902,12 +924,6 @@
       if (cur === undefined) return 'error';
       if (cur && !cur.ended && roomActivity(cur) > Date.now() - ROOM_TTL) return 'taken';
       if (cur) await archiveRoomData(cur);
-      if (!USE_REMOTE) {
-        const map = getLocalRoomsMap();
-        map[code] = room;
-        saveLocalRoomsMap(map);
-        return 'ok';
-      }
       try {
         await fetchT(dbUrl(code), {
           method: 'PUT',
@@ -946,12 +962,23 @@
       } catch (err) {}
     }
 
-    function toggleSound() {
-      appState.soundOn = !appState.soundOn;
-      safeWriteStorage(STORAGE_KEYS.SOUND, appState.soundOn);
+    async function toggleSound() {
+      const previous = appState.soundOn;
+      appState.soundOn = !previous;
       updateSoundButtonUI();
-      if (appState.soundOn) {
-        playTone(620, 0.08, 'triangle', 0.05);
+      try {
+        const res = await fetchT(dbBase() + 'users/' + encodeURIComponent(appState.clientId) + '/preferences.json', {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ soundOn: appState.soundOn })
+        });
+        if (!res.ok) throw new Error('HTTP ' + res.status);
+        broadcastSync({ type: 'sound_preference_updated', soundOn: appState.soundOn });
+        if (appState.soundOn) playTone(620, 0.08, 'triangle', 0.05);
+      } catch (err) {
+        appState.soundOn = previous;
+        updateSoundButtonUI();
+        showNotice('บันทึกการตั้งค่าเสียงไม่สำเร็จ กรุณาตรวจสอบการเชื่อมต่อฐานข้อมูล');
       }
     }
 
@@ -974,9 +1001,9 @@
     };
 
     const appState = {
-      clientId: getClientId(),
+      clientId: '',
       view: 'home',
-      soundOn: safeReadStorage(STORAGE_KEYS.SOUND) !== false,
+      soundOn: true,
       adminUnlocked: false,
       mode: 'solo',
       roomCode: null,
@@ -1005,28 +1032,58 @@
     }
 
     // บันทึกผู้ใช้ (นับจำนวนผู้ใช้ไม่ซ้ำ) ที่ /thats_life/users/{clientId}
-    function registerUniqueVisitor(clientId) {
-      if (!USE_REMOTE || !clientId) return;
-      try {
-        fetchT(dbBase() + 'users/' + encodeURIComponent(clientId) + '.json', {
-          method: 'PATCH',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ lastSeen: { '.sv': 'timestamp' } })
-        }).catch(() => {});
-      } catch (err) {}
+    async function registerUniqueVisitor(clientId) {
+      if (!clientId) throw new Error('Authenticated user ID is unavailable');
+      const res = await fetchT(dbBase() + 'users/' + encodeURIComponent(clientId) + '.json', {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ lastSeen: { '.sv': 'timestamp' } })
+      });
+      if (!res.ok) throw new Error('Could not register user: HTTP ' + res.status);
     }
 
     // นับสถิติรวมที่ /thats_life/stats/{field} ด้วยตัวนับบวกค่าฝั่งเซิร์ฟเวอร์ (หลายเครื่องนับพร้อมกันได้ไม่ทับกัน)
-    function recordStat(field) {
+    async function recordStat(field) {
+      appState.stats[field] = (Number(appState.stats[field]) || 0) + 1;
       try {
-        appState.stats[field] = (Number(appState.stats[field]) || 0) + 1;
-        if (!USE_REMOTE) return;
-        fetchT(dbBase() + 'stats/' + encodeURIComponent(field) + '.json', {
+        const res = await fetchT(dbBase() + 'stats/' + encodeURIComponent(field) + '.json', {
           method: 'PUT',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ '.sv': { increment: 1 } })
-        }).catch(() => {});
-      } catch (err) {}
+        });
+        if (!res.ok) throw new Error('HTTP ' + res.status);
+        return true;
+      } catch (err) {
+        showNotice('บันทึกสถิติไม่สำเร็จ กรุณาตรวจสอบการเชื่อมต่อฐานข้อมูล');
+        return false;
+      }
+    }
+
+    async function loadUserPreferences() {
+      const url = dbBase() + 'users/' + encodeURIComponent(appState.clientId) + '/preferences.json';
+      const res = await fetchT(url, { cache: 'no-store' });
+      if (!res.ok) throw new Error('Could not load preferences: HTTP ' + res.status);
+      const preferences = await res.json();
+      if (preferences && typeof preferences.soundOn === 'boolean') {
+        appState.soundOn = preferences.soundOn;
+        return;
+      }
+
+      let legacySound = null;
+      try {
+        legacySound = readLegacyStorage(LEGACY_STORAGE_KEYS.SOUND);
+      } catch (err) {
+        return;
+      }
+      if (typeof legacySound === 'boolean') {
+        const saveRes = await fetchT(url, {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ soundOn: legacySound })
+        });
+        if (!saveRes.ok) throw new Error('Could not migrate sound preference: HTTP ' + saveRes.status);
+        appState.soundOn = legacySound;
+      }
     }
 
     function showNotice(message) {
@@ -1120,15 +1177,6 @@
     const beatSeen = {};
     let lastCardSeq = 0;
     let roomSyncing = false;
-
-    function getLocalRoomsMap() {
-      const data = safeReadStorage(STORAGE_KEYS.ROOMS);
-      return data && typeof data === 'object' ? data : {};
-    }
-
-    function saveLocalRoomsMap(map) {
-      safeWriteStorage(STORAGE_KEYS.ROOMS, map);
-    }
 
     function shuffledIds(avoidFirst) {
       const ids = LIFE_CARDS.map((c) => c.id);
@@ -1816,7 +1864,6 @@
     }
 
     async function soloSaveComment(cm) {
-      if (!USE_REMOTE) return true;
       try {
         const payload = buildSoloPayload(cm, cm.cardId);
         const res = await fetchT(soloPathUrl(payload.clientId + '/' + cm.id), {
@@ -1832,26 +1879,23 @@
 
     // ย้ายข้อมูลเก่าใน localStorage ขึ้น database แล้วลบทิ้ง (ทำครั้งเดียวต่อเครื่อง; ถ้าล้มเหลวจะลองใหม่ครั้งหน้า)
     async function migrateLegacyLocalData() {
-      if (!USE_REMOTE) return;
-      const legacyKeys = [STORAGE_KEYS.COMMENTS, STORAGE_KEYS.SOLO_GAME, STORAGE_KEYS.STATS, STORAGE_KEYS.KNOWN_USERS, STORAGE_KEYS.SOLO_SYNCED];
+      const legacyKeys = Object.values(LEGACY_STORAGE_KEYS);
       let ls;
       try {
         ls = window.localStorage;
-        if (!legacyKeys.some((k) => ls.getItem(k) !== null)) return;
+        if (!legacyKeys.some((k) => ls.getItem(k) !== null)) return true;
       } catch (err) {
-        return;
+        return true;
       }
       try {
         const clientId = getClientId();
-        const syncedRaw = safeReadStorage(STORAGE_KEYS.SOLO_SYNCED);
-        const synced = new Set(Array.isArray(syncedRaw) ? syncedRaw : []);
 
-        // 1) ความเห็นเล่นเดี่ยวที่ยังไม่เคยขึ้น database
-        const comments = safeReadStorage(STORAGE_KEYS.COMMENTS) || {};
+        // Import all local comments to the authenticated user's path; writes are idempotent by comment ID.
+        const comments = readLegacyStorage(LEGACY_STORAGE_KEYS.COMMENTS) || {};
         for (let i = 1; i <= LIFE_CARDS.length; i++) {
           const list = Array.isArray(comments['card_' + i]) ? comments['card_' + i] : [];
           for (const cm of list) {
-            if (!cm || !cm.id || !cm.text || synced.has(cm.id)) continue;
+            if (!cm || !cm.id || !cm.text) continue;
             const payload = buildSoloPayload(cm, i);
             payload.clientId = clientId;
             const res = await fetchT(soloPathUrl(clientId + '/' + cm.id), {
@@ -1863,27 +1907,104 @@
           }
         }
 
-        // 2) สถิติเก่าในเครื่อง: บวกเข้าตัวนับรวมทีละฟิลด์ แล้วลบฟิลด์ที่ย้ายแล้วทันที (กันนับซ้ำถ้าล้มกลางทาง)
-        const st = safeReadStorage(STORAGE_KEYS.STATS);
-        if (st && typeof st === 'object') {
-          for (const field of Object.keys(defaultStats)) {
-            const n = Number(st[field]) || 0;
-            if (n > 0) {
-              const res = await fetchT(dbBase() + 'stats/' + field + '.json', {
-                method: 'PUT',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ '.sv': { increment: n } })
-              });
-              if (!res.ok) throw new Error('stats failed');
-            }
-            delete st[field];
-            safeWriteStorage(STORAGE_KEYS.STATS, st);
+        const legacyClientId = readLegacyStorage(LEGACY_STORAGE_KEYS.CLIENT_ID);
+        if (typeof legacyClientId === 'string' && /^[A-Za-z0-9_-]+$/.test(legacyClientId) && legacyClientId !== clientId) {
+          const legacyPath = soloPathUrl(legacyClientId);
+          const oldDataRes = await fetchT(legacyPath, { cache: 'no-store' });
+          if (!oldDataRes.ok) throw new Error('legacy comment read failed');
+          const oldData = await oldDataRes.json();
+          const oldComments = oldData && typeof oldData === 'object'
+            ? (oldData.id ? [oldData] : Object.values(oldData))
+            : [];
+          const validOldComments = oldComments.filter((cm) => cm && cm.id && cm.text);
+          for (const cm of validOldComments) {
+            const payload = buildSoloPayload(cm, cm.cardId);
+            payload.clientId = clientId;
+            const saved = await fetchT(soloPathUrl(clientId + '/' + cm.id), {
+              method: 'PUT',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify(payload)
+            });
+            if (!saved.ok) throw new Error('legacy comment copy failed');
+          }
+          if (validOldComments.length === oldComments.length && oldComments.length > 0) {
+            const removed = await fetchT(legacyPath, { method: 'DELETE' });
+            if (!removed.ok) throw new Error('legacy comment cleanup failed');
           }
         }
 
-        legacyKeys.forEach((k) => { try { ls.removeItem(k); } catch (e) {} });
+        // Restore local rooms and archives only when no database copy exists.
+        const localRooms = readLegacyStorage(LEGACY_STORAGE_KEYS.ROOMS) || {};
+        for (const code of Object.keys(localRooms)) {
+          const path = dbBase() + 'rooms/' + encodeURIComponent(code) + '.json';
+          const current = await fetchT(path, { cache: 'no-store' });
+          if (!current.ok) throw new Error('room migration read failed');
+          if (await current.json() === null) {
+            const saved = await fetchT(path, {
+              method: 'PUT',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify(localRooms[code])
+            });
+            if (!saved.ok) throw new Error('room migration write failed');
+          }
+        }
+
+        const localArchive = readLegacyStorage(LEGACY_STORAGE_KEYS.ARCHIVE) || {};
+        for (const key of Object.keys(localArchive)) {
+          const path = dbBase() + 'archive/' + encodeURIComponent(key) + '.json';
+          const current = await fetchT(path, { cache: 'no-store' });
+          if (!current.ok) throw new Error('archive migration read failed');
+          if (await current.json() === null) {
+            const saved = await fetchT(path, {
+              method: 'PUT',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify(localArchive[key])
+            });
+            if (!saved.ok) throw new Error('archive migration write failed');
+          }
+        }
+
+        const oldUsers = readLegacyStorage(LEGACY_STORAGE_KEYS.KNOWN_USERS);
+        if (Array.isArray(oldUsers)) {
+          for (const id of new Set(oldUsers)) {
+            if (typeof id !== 'string' || id === legacyClientId || !/^[A-Za-z0-9_-]+$/.test(id)) continue;
+            const importedUser = await fetchT(dbBase() + 'users/' + encodeURIComponent(id) + '.json', {
+              method: 'PATCH',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ lastSeen: { '.sv': 'timestamp' } })
+            });
+            if (!importedUser.ok) throw new Error('legacy user migration failed');
+          }
+        }
+        if (typeof legacyClientId === 'string' && /^[A-Za-z0-9_-]+$/.test(legacyClientId) && legacyClientId !== clientId) {
+          const removedUser = await fetchT(dbBase() + 'users/' + encodeURIComponent(legacyClientId) + '.json', { method: 'DELETE' });
+          if (!removedUser.ok) throw new Error('legacy user cleanup failed');
+        }
+
+        // Apply old stats once, atomically with a per-user marker to prevent double counting.
+        const markerPath = dbBase() + 'migrations/' + encodeURIComponent(clientId) + '/legacyLocalData.json';
+        const markerRes = await fetchT(markerPath, { cache: 'no-store' });
+        if (!markerRes.ok) throw new Error('migration status read failed');
+        if (await markerRes.json() === null) {
+          const st = readLegacyStorage(LEGACY_STORAGE_KEYS.STATS);
+          const update = {};
+          for (const field of Object.keys(defaultStats)) {
+            const value = Number(st && st[field]) || 0;
+            if (value > 0) update['stats/' + field] = { '.sv': { increment: value } };
+          }
+          update['migrations/' + clientId + '/legacyLocalData'] = { completedAt: { '.sv': 'timestamp' } };
+          const migrated = await fetchT(dbBase() + '.json', {
+            method: 'PATCH',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(update)
+          });
+          if (!migrated.ok) throw new Error('legacy stats migration failed');
+        }
+
+        legacyKeys.forEach((key) => ls.removeItem(key));
+        return true;
       } catch (err) {
-        // ลองใหม่ครั้งหน้า ข้อมูลเดิมยังอยู่ในเครื่อง
+        return false;
       }
     }
 
@@ -1973,16 +2094,15 @@
         code: room.code || null, createdAt: room.createdAt || null, endedAt: Date.now(),
         gameNo: room.gameNo || 1, members: room.members || null, comments: room.comments
       };
-      if (USE_REMOTE) {
-        try {
-          await fetch(FIREBASE_DB_URL.replace(/\/$/, '') + '/thats_life/archive/' + key + '.json', {
-            method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(data)
-          });
-        } catch (err) {}
-      } else {
-        const all = safeReadStorage(STORAGE_KEYS.ARCHIVE) || {};
-        all[key] = data;
-        safeWriteStorage(STORAGE_KEYS.ARCHIVE, all);
+      try {
+        const res = await fetchT(dbBase() + 'archive/' + encodeURIComponent(key) + '.json', {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(data)
+        });
+        if (!res.ok) throw new Error('HTTP ' + res.status);
+      } catch (err) {
+        showNotice('บันทึกข้อมูลห้องเก็บถาวรไม่สำเร็จ');
       }
     }
 
@@ -2083,7 +2203,6 @@
 
     async function adminLoadOverview() {
       refreshAdminOverviewStats();
-      if (!USE_REMOTE) return;
       try {
         const base = dbBase();
         const res = await Promise.all([
@@ -2103,9 +2222,7 @@
     }
 
     // =====================================================================
-    // แท็บตรวจสอบความคิดเห็น: เลือกการ์ด -> ดูความเห็นทั้งหมดจากฐานข้อมูล -> ติ๊กเลือกลบทีละความเห็น หรือเลือกทั้งหมด
-    // อ่านจาก Firebase: /thats_life/rooms (ห้องที่ยังอยู่) + /thats_life/archive (ห้องที่จบแล้ว)
-    // และรวมความเห็นโหมดเล่นเดี่ยวที่เก็บในเครื่องนี้ (localStorage) ด้วย
+    // แท็บตรวจสอบความคิดเห็น: อ่านและลบความเห็นจาก Firebase
     // =====================================================================
     let adminDbState = { status: 'idle', items: [], loadedAt: 0, error: '' };
     let adminSelectedCardId = null;
@@ -2116,15 +2233,9 @@
     const adminSelectedIds = new Set();
 
     async function adminFetchJson(url, opts) {
-      const ctrl = new AbortController();
-      const timer = setTimeout(() => ctrl.abort(), 20000);
-      try {
-        const res = await fetch(url, Object.assign({ signal: ctrl.signal, cache: 'no-store' }, opts));
-        if (!res.ok) throw new Error('HTTP ' + res.status);
-        return await res.json();
-      } finally {
-        clearTimeout(timer);
-      }
+      const res = await fetchT(url, Object.assign({ cache: 'no-store' }, opts), 20000);
+      if (!res.ok) throw new Error('HTTP ' + res.status);
+      return await res.json();
     }
 
     function adminCollectDbComments(roomsMap, archiveMap, soloMap) {
@@ -2170,21 +2281,16 @@
         let archive;
         let solo = {};
         let soloError = '';
-        if (USE_REMOTE) {
-          const base = FIREBASE_DB_URL.replace(/\/$/, '') + '/thats_life/';
-          const res = await Promise.all([
-            adminFetchJson(base + 'rooms.json'),
-            adminFetchJson(base + 'archive.json'),
-            adminFetchJson(base + 'solo.json').then((v) => ({ ok: true, v }), (e) => ({ ok: false, e }))
-          ]);
-          rooms = res[0];
-          archive = res[1];
-          if (res[2].ok) solo = res[2].v || {};
-          else soloError = String((res[2].e && res[2].e.message) || res[2].e);
-        } else {
-          rooms = getLocalRoomsMap();
-          archive = safeReadStorage(STORAGE_KEYS.ARCHIVE) || {};
-        }
+        const base = dbBase();
+        const res = await Promise.all([
+          adminFetchJson(base + 'rooms.json'),
+          adminFetchJson(base + 'archive.json'),
+          adminFetchJson(base + 'solo.json').then((v) => ({ ok: true, v }), (e) => ({ ok: false, e }))
+        ]);
+        rooms = res[0];
+        archive = res[1];
+        if (res[2].ok) solo = res[2].v || {};
+        else soloError = String((res[2].e && res[2].e.message) || res[2].e);
         adminDbState = { status: 'ok', items: adminCollectDbComments(rooms, archive, solo), loadedAt: Date.now(), error: '', soloError };
       } catch (err) {
         adminDbState = Object.assign({}, adminDbState, { status: 'error', error: String((err && err.message) || err) });
@@ -2201,7 +2307,13 @@
         if (!Array.isArray(list)) continue;
         list.forEach((cm) => {
           if (!cm || !cm.id || map.has(cm.id)) return;
-          map.set(cm.id, { id: cm.id, cardId: i, comment: cm, sources: [], local: true });
+          map.set(cm.id, {
+            id: cm.id,
+            cardId: i,
+            comment: cm,
+            sources: [{ type: 'solo', path: appState.clientId + '/' + cm.id }],
+            local: true
+          });
         });
       }
       return Array.from(map.values());
@@ -2271,17 +2383,7 @@
         }
       }));
 
-      if (!USE_REMOTE) {
-        const rooms = getLocalRoomsMap();
-        Object.keys(roomUpdates).forEach((code) => { if (rooms[code]) applyPatch(rooms[code], roomUpdates[code]); });
-        saveLocalRoomsMap(rooms);
-        const arch = safeReadStorage(STORAGE_KEYS.ARCHIVE) || {};
-        Object.keys(archiveUpdates).forEach((key) => { if (arch[key]) applyPatch(arch[key], archiveUpdates[key]); });
-        safeWriteStorage(STORAGE_KEYS.ARCHIVE, arch);
-        return true;
-      }
-
-      const base = FIREBASE_DB_URL.replace(/\/$/, '') + '/thats_life/';
+      const base = dbBase();
       const jobs = [];
       Object.keys(roomUpdates).forEach((code) => jobs.push([base + 'rooms/' + encodeURIComponent(code) + '.json', roomUpdates[code]]));
       Object.keys(archiveUpdates).forEach((key) => jobs.push([base + 'archive/' + encodeURIComponent(key) + '.json', archiveUpdates[key]]));
@@ -2327,13 +2429,12 @@
       renderAdminModerationList();
 
       const dbTargets = targets.filter((it) => it.sources.length > 0);
-      const localTargets = targets.filter((it) => it.local);
       let ok = true;
       if (dbTargets.length > 0) ok = await adminDeleteFromDb(dbTargets);
 
       if (ok) {
         {
-          // ลบสำเนาในเครื่องนี้ด้วย (ความเห็นเล่นเดี่ยวที่อัปโหลดแล้วยังมีสำเนาใน localStorage)
+          // Remove the current-session copy after deleting the database record.
           const key = 'card_' + cardId;
           const ids = new Set(targets.map((it) => it.id));
           const list = Array.isArray(appState.commentsByCard[key]) ? appState.commentsByCard[key] : [];
@@ -2517,32 +2618,35 @@
             if (!msg || typeof msg !== 'object') return;
             if (msg.type === 'room_updated' && msg.code === appState.roomCode) {
               syncRoomNow();
+            } else if (msg.type === 'sound_preference_updated' && typeof msg.soundOn === 'boolean') {
+              appState.soundOn = msg.soundOn;
+              updateSoundButtonUI();
             }
           };
         }
       } catch (err) {}
-
-      try {
-        window.addEventListener('storage', (ev) => {
-          if (!ev || !ev.key) return;
-          if (ev.key === STORAGE_KEYS.ROOMS && appState.roomCode) {
-            syncRoomNow();
-          }
-        });
-      } catch (err) {}
     }
 
-    document.addEventListener('DOMContentLoaded', () => {
+    document.addEventListener('DOMContentLoaded', async () => {
+      const overlay = document.getElementById('startupOverlay');
+      const status = document.getElementById('startupMessage');
       try {
+        await initializeFirebaseAuth();
+        await loadUserPreferences();
         appState.commentsByCard = loadCommentsMap();
         updateSoundButtonUI();
         initSyncListeners();
-        migrateLegacyLocalData();
-        registerUniqueVisitor(appState.clientId);
-        recordStat('visits');
+        const migrated = await migrateLegacyLocalData();
+        await registerUniqueVisitor(appState.clientId);
+        await recordStat('visits');
         switchView('home');
+        if (overlay) overlay.classList.add('hidden');
+        if (!migrated) showNotice('ย้ายข้อมูลเดิมไปฐานข้อมูลไม่สำเร็จ ข้อมูลเก่ายังอยู่ในเครื่อง กรุณารีโหลดเพื่อลองอีกครั้ง');
       } catch (err) {
-        switchView('home');
+        if (status) {
+          status.textContent = 'เริ่มแอปไม่ได้: ' + String((err && err.message) || err) +
+            ' กรุณาตรวจสอบ Firebase Web API key, Anonymous Authentication และ Database Rules';
+        }
       }
     });
   </script>
