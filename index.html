@@ -525,26 +525,7 @@
           </h3>
         </div>
 
-        <div class="grid grid-cols-2 border-b border-[#59529c] text-sm sm:text-base font-semibold">
-          <button
-            id="sortLatestBtn"
-            type="button"
-            onclick="setCommentSort('latest')"
-            class="pb-2 text-center text-white border-b-2 border-amber-200 cursor-pointer"
-          >
-            ล่าสุด
-          </button>
-          <button
-            id="sortPopularBtn"
-            type="button"
-            onclick="setCommentSort('popular')"
-            class="pb-2 text-center text-slate-300/75 border-b-2 border-transparent cursor-pointer"
-          >
-            ยอดนิยม
-          </button>
-        </div>
-
-        <div id="commentsList" class="space-y-3 max-h-80 overflow-y-auto pr-0.5"></div>
+        <div id="commentsList" class="space-y-2.5 max-h-72 overflow-y-auto pr-0.5"></div>
 
         <div class="space-y-2.5 pt-1">
           <textarea
@@ -768,6 +749,8 @@
     const STORAGE_KEYS = {
       ROOMS: 'thats_life_rooms_v2',
       COMMENTS: 'thats_life_comments_v2',
+      SOLO_GAME: 'thats_life_solo_game_v1',
+      ARCHIVE: 'thats_life_archive_v1',
       STATS: 'thats_life_stats_v2',
       CLIENT_ID: 'thats_life_client_id_v2',
       KNOWN_USERS: 'thats_life_known_users_v2',
@@ -910,6 +893,7 @@
       const cur = await roomGet(code);
       if (cur === undefined) return 'error';
       if (cur && roomActivity(cur) > Date.now() - ROOM_TTL) return 'taken';
+      if (cur) await archiveRoomData(cur);
       if (!USE_REMOTE) {
         const map = getLocalRoomsMap();
         map[code] = room;
@@ -1313,6 +1297,16 @@
       appState.roomStarted = Boolean(room.started);
       appState.drawnIds = Array.isArray(room.drawnIds) ? room.drawnIds.slice() : [];
 
+      const meRec = room.members && room.members[me];
+      if (meRec && meRec.name) appState.myName = meRec.name;
+      appState.gameNo = Number(room.gameNo) || 1;
+      const remoteComments = room.comments || {};
+      Object.keys(pendingComments).forEach((id) => {
+        if (remoteComments[id] || Date.now() - pendingComments[id].at > 15000) delete pendingComments[id];
+      });
+      appState.roomComments = Object.assign({}, remoteComments, pendingComments);
+      if (appState.view === 'card' && appState.currentCard) renderCommentsForCard(appState.currentCard);
+
       if (appState.view === 'room') renderRoomView();
       updateRoomHeaderBadges();
 
@@ -1371,7 +1365,7 @@
       const order = shuffledIds(prev && prev.firstId);
       await roomPatch(appState.roomCode, {
         started: true, activeCardId: null, cardSeq: 0, drawnIds: [],
-        deckOrder: order, firstId: order[0], updatedAt: Date.now()
+        deckOrder: order, firstId: order[0], gameNo: (Number(prev && prev.gameNo) || 0) + 1, updatedAt: Date.now()
       });
       appState.roomStarted = true;
       renderDeckBack();
@@ -1409,7 +1403,10 @@
         if (room) {
           const others = getActiveMembers(room).filter((id) => id !== appState.clientId);
           await roomPatch(code, { ['members/' + appState.clientId]: null });
-          if (others.length === 0) await roomRemove(code);
+          if (others.length === 0) {
+            await archiveRoomData(room);
+            await roomRemove(code);
+          }
         }
       }
       goHome();
@@ -1485,6 +1482,7 @@
         [appState.deckQueue[0], appState.deckQueue[k]] = [appState.deckQueue[k], appState.deckQueue[0]];
       }
       lastSoloFirstId = appState.deckQueue[0].id;
+      safeWriteStorage(STORAGE_KEYS.SOLO_GAME, getSoloGameNo() + 1);
       recordStat('soloStarts');
       playTone(640, 0.08, 'triangle', 0.05);
       renderDeckBack();
@@ -1658,26 +1656,6 @@
     // =========================================================================
     // 8. ความเห็นและคำตอบกลับถาวร แยกตามไพ่แต่ละใบ (ไม่มีปุ่มซ่อนสำหรับผู้ใช้ทั่วไป)
     // =========================================================================
-    function setCommentSort(sortType) {
-      appState.commentSort = sortType === 'popular' ? 'popular' : 'latest';
-      const latestBtn = document.getElementById('sortLatestBtn');
-      const popularBtn = document.getElementById('sortPopularBtn');
-
-      if (latestBtn && popularBtn) {
-        if (appState.commentSort === 'latest') {
-          latestBtn.className = 'pb-2 text-center text-white border-b-2 border-amber-200 cursor-pointer';
-          popularBtn.className = 'pb-2 text-center text-slate-400 border-b-2 border-transparent cursor-pointer';
-        } else {
-          popularBtn.className = 'pb-2 text-center text-white border-b-2 border-amber-200 cursor-pointer';
-          latestBtn.className = 'pb-2 text-center text-slate-400 border-b-2 border-transparent cursor-pointer';
-        }
-      }
-
-      if (appState.currentCard) {
-        renderCommentsForCard(appState.currentCard);
-      }
-    }
-
     function getCommentsForCardId(cardId) {
       const key = 'card_' + Number(cardId);
       if (!Array.isArray(appState.commentsByCard[key])) {
@@ -1686,7 +1664,29 @@
       return appState.commentsByCard[key];
     }
 
-    function submitCardComment() {
+    // ---------- ความเห็น: เห็นชื่อ + ข้อความ ทุกคนในห้องเห็นตรงกัน ----------
+    const pendingComments = {};
+
+    function getSoloGameNo() {
+      return Number(safeReadStorage(STORAGE_KEYS.SOLO_GAME)) || 1;
+    }
+
+    function currentGameNo() {
+      return appState.mode === 'room' ? Number(appState.gameNo) || 1 : getSoloGameNo();
+    }
+
+    // เกมใหม่ = เลขเกมเพิ่ม ความเห็นเก่าไม่ถูกแสดงอีก แต่ข้อมูลยังเก็บไว้ครบ
+    function getVisibleComments(cardId) {
+      const game = currentGameNo();
+      const source = appState.mode === 'room'
+        ? Object.values(appState.roomComments || {})
+        : getCommentsForCardId(cardId);
+      return source
+        .filter((c) => c && Number(c.cardId) === Number(cardId) && (Number(c.game) || 1) === game && c.hidden !== true)
+        .sort((x, y) => (x.at || x.createdAt || 0) - (y.at || y.createdAt || 0));
+    }
+
+    async function submitCardComment() {
       if (!appState.currentCard) return;
       const textarea = document.getElementById('commentInput');
       const text = textarea ? String(textarea.value || '').trim() : '';
@@ -1694,90 +1694,36 @@
         showNotice('กรุณาพิมพ์ความเห็นก่อนกดส่ง');
         return;
       }
-
-      const cardId = appState.currentCard.id;
-      const key = 'card_' + Number(cardId);
-      const list = getCommentsForCardId(cardId);
-
-      const newComment = {
+      const card = appState.currentCard;
+      const cm = {
         id: 'cm_' + Date.now() + '_' + Math.random().toString(36).slice(2, 7),
-        cardId: Number(cardId),
+        cardId: Number(card.id),
+        name: appState.myName || getSanitizedCreatorName() || 'ผู้เล่น',
         text,
-        likes: 0,
-        likedByMe: false,
-        hidden: false,
-        createdAt: Date.now(),
-        replies: []
+        at: Date.now(),
+        game: currentGameNo()
       };
-
-      list.unshift(newComment);
-      appState.commentsByCard[key] = list;
-      saveCommentsMap();
-
       if (textarea) textarea.value = '';
       playTone(600, 0.07, 'sine', 0.05);
-      renderCommentsForCard(appState.currentCard);
+
+      if (appState.mode === 'room' && appState.roomCode) {
+        pendingComments[cm.id] = cm;
+        appState.roomComments = Object.assign({}, appState.roomComments, { [cm.id]: cm });
+        renderCommentsForCard(card);
+        await roomPatch(appState.roomCode, { ['comments/' + cm.id]: cm, updatedAt: Date.now() });
+        return;
+      }
+
+      const key = 'card_' + Number(card.id);
+      const list = getCommentsForCardId(card.id);
+      list.push(Object.assign({ likes: 0, hidden: false, createdAt: cm.at, replies: [] }, cm));
+      appState.commentsByCard[key] = list;
+      saveCommentsMap();
+      renderCommentsForCard(card);
       if (appState.adminUnlocked) {
         refreshAdminOverviewStats();
         if (activeAdminTab === 'moderation') renderAdminModerationList();
       }
-    }
-
-    function toggleLikeComment(commentId) {
-      if (!appState.currentCard) return;
-      const list = getCommentsForCardId(appState.currentCard.id);
-      const target = list.find((c) => c.id === commentId);
-      if (!target) return;
-
-      if (target.likedByMe) {
-        target.likedByMe = false;
-        target.likes = Math.max(0, (Number(target.likes) || 0) - 1);
-      } else {
-        target.likedByMe = true;
-        target.likes = (Number(target.likes) || 0) + 1;
-      }
-
-      saveCommentsMap();
-      playTone(650, 0.05, 'triangle', 0.04);
-      renderCommentsForCard(appState.currentCard);
-    }
-
-    function toggleReplyBox(commentId) {
-      const box = document.getElementById('replyBox_' + commentId);
-      if (box) {
-        box.classList.toggle('hidden');
-        const input = document.getElementById('replyInput_' + commentId);
-        if (input && !box.classList.contains('hidden')) {
-          input.focus();
-        }
-      }
-    }
-
-    function submitReply(commentId) {
-      if (!appState.currentCard) return;
-      const input = document.getElementById('replyInput_' + commentId);
-      const replyText = input ? String(input.value || '').trim() : '';
-      if (!replyText) {
-        showNotice('กรุณาพิมพ์คำตอบกลับก่อนส่ง');
-        return;
-      }
-
-      const list = getCommentsForCardId(appState.currentCard.id);
-      const target = list.find((c) => c.id === commentId);
-      if (!target) return;
-
-      if (!Array.isArray(target.replies)) {
-        target.replies = [];
-      }
-      target.replies.push({
-        id: 'rp_' + Date.now() + '_' + Math.random().toString(36).slice(2, 6),
-        text: replyText,
-        createdAt: Date.now()
-      });
-
-      saveCommentsMap();
-      playTone(580, 0.06, 'sine', 0.045);
-      renderCommentsForCard(appState.currentCard);
     }
 
     function renderCommentsForCard(card) {
@@ -1785,97 +1731,50 @@
       const container = document.getElementById('commentsList');
       if (!card || !container) return;
 
-      const visibleList = getCommentsForCardId(card.id)
-        .filter((cm) => cm && cm.hidden !== true)
-        .slice();
+      const list = getVisibleComments(card.id);
+      if (heading) heading.textContent = `ความเห็นไพ่ใบที่ ${card.id} (${list.length})`;
 
-      if (heading) {
-        heading.textContent = `ความเห็นไพ่ใบที่ ${card.id} (${visibleList.length})`;
-      }
+      const sig = card.id + ':' + list.map((c) => c.id).join(',');
+      if (container.dataset.sig === sig) return;
+      container.dataset.sig = sig;
 
-      if (appState.commentSort === 'popular') {
-        visibleList.sort((a, b) => {
-          const diff = (Number(b.likes) || 0) - (Number(a.likes) || 0);
-          if (diff !== 0) return diff;
-          return (Number(b.createdAt) || 0) - (Number(a.createdAt) || 0);
-        });
-      } else {
-        visibleList.sort((a, b) => (Number(b.createdAt) || 0) - (Number(a.createdAt) || 0));
-      }
-
-      if (visibleList.length === 0) {
-        container.innerHTML = `
-          <p class="text-center text-sm text-slate-200/85 py-3">
-            ยังไม่มีความเห็นสำหรับไพ่ใบนี้ มาเป็นคนแรกเลย
-          </p>
-        `;
+      if (list.length === 0) {
+        container.innerHTML = `<p class="text-center text-sm text-slate-200/85 py-3">ยังไม่มีความเห็นสำหรับไพ่ใบนี้ มาเป็นคนแรกเลย</p>`;
         return;
       }
-
-      container.innerHTML = visibleList
-        .map((cm) => {
-          const replies = Array.isArray(cm.replies) ? cm.replies : [];
-          const repliesHtml = replies
-            .map(
-              (rp) => `
-              <div class="ml-3 pl-2.5 border-l-2 border-[#756dc2] py-1 text-xs sm:text-sm text-slate-100">
-                ${escapeHtml(rp.text)}
-              </div>
-            `
-            )
-            .join('');
-
-          return `
-            <div class="p-3 rounded-2xl bg-[#2b255c]/95 border border-[#5d55a1] space-y-2">
-              <p class="text-sm sm:text-base text-white leading-relaxed break-words">
-                ${escapeHtml(cm.text)}
-              </p>
-
-              <div class="flex items-center gap-3 text-xs sm:text-sm text-slate-200">
-                <button
-                  type="button"
-                  onclick="toggleLikeComment('${escapeHtml(cm.id)}')"
-                  class="px-2.5 py-1 rounded-xl bg-[#383075] hover:bg-[#463d8f] text-amber-200 font-semibold cursor-pointer"
-                >
-                  ถูกใจ (${Number(cm.likes) || 0})
-                </button>
-                <button
-                  type="button"
-                  onclick="toggleReplyBox('${escapeHtml(cm.id)}')"
-                  class="px-2.5 py-1 rounded-xl bg-[#383075] hover:bg-[#463d8f] text-slate-100 cursor-pointer"
-                >
-                  ตอบกลับ (${replies.length})
-                </button>
-              </div>
-
-              ${repliesHtml ? `<div class="space-y-1 pt-0.5">${repliesHtml}</div>` : ''}
-
-              <div id="replyBox_${escapeHtml(cm.id)}" class="hidden pt-1 flex items-center gap-2">
-                <input
-                  id="replyInput_${escapeHtml(cm.id)}"
-                  type="text"
-                  maxlength="400"
-                  placeholder="พิมพ์คำตอบกลับ..."
-                  class="flex-1 min-w-0 px-3 py-1.5 input-indigo text-xs sm:text-sm"
-                  onkeydown="if (event.key === 'Enter') { submitReply('${escapeHtml(cm.id)}'); }"
-                />
-                <button
-                  type="button"
-                  onclick="submitReply('${escapeHtml(cm.id)}')"
-                  class="px-3 py-1.5 rounded-xl btn-join-yellow text-xs sm:text-sm font-bold shrink-0 cursor-pointer"
-                >
-                  ส่ง
-                </button>
-              </div>
-            </div>
-          `;
-        })
+      container.innerHTML = list
+        .map(
+          (cm) => `
+          <div class="p-3 rounded-2xl bg-[#2b255c]/95 border border-[#5d55a1]">
+            <p class="text-xs sm:text-sm font-bold text-amber-200 break-words">${escapeHtml(cm.name || 'ผู้เล่น')}</p>
+            <p class="text-sm sm:text-base text-white leading-relaxed break-words">${escapeHtml(cm.text)}</p>
+          </div>`
+        )
         .join('');
+      container.scrollTop = container.scrollHeight;
     }
 
-    // =========================================================================
-    // 9. ระบบแอดมิน (รหัสผ่าน lpk2569) สถิติผู้ใช้งาน & ซ่อน/เลิกซ่อนความเห็น
-    // =========================================================================
+    // เก็บข้อมูลห้องที่จบแล้วไว้ (ไม่ลบทิ้ง)
+    async function archiveRoomData(room) {
+      if (!room || !room.comments || Object.keys(room.comments).length === 0) return;
+      const key = (room.code || 'x') + '-' + (room.createdAt || Date.now());
+      const data = {
+        code: room.code || null, createdAt: room.createdAt || null, endedAt: Date.now(),
+        gameNo: room.gameNo || 1, members: room.members || null, comments: room.comments
+      };
+      if (USE_REMOTE) {
+        try {
+          await fetch(FIREBASE_DB_URL.replace(/\/$/, '') + '/thats_life/archive/' + key + '.json', {
+            method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(data)
+          });
+        } catch (err) {}
+      } else {
+        const all = safeReadStorage(STORAGE_KEYS.ARCHIVE) || {};
+        all[key] = data;
+        safeWriteStorage(STORAGE_KEYS.ARCHIVE, all);
+      }
+    }
+
     function handleAdminButtonClick() {
       if (appState.adminUnlocked) {
         openStatsModal();
