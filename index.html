@@ -520,12 +520,13 @@
         ถกเถียงกันเลย! แล้วเขียนความเห็นของคุณด้านล่าง
       </h2>
 
-      <!-- ความเห็นแยกตามไพ่แต่ละใบแบบถาวร (ผู้ใช้ทั่วไปไม่มีปุ่มซ่อนความคิดเห็น) -->
+      <!-- ความเห็นทั้งหมดของไพ่ใบนี้จาก database (ทุกเกม ทุกห้อง ทุกคน) ไม่แสดงความเห็นที่แอดมินซ่อน -->
       <div class="panel-indigo w-full max-w-md mt-3 p-4 sm:p-5 space-y-3.5">
-        <div class="flex items-center justify-between">
+        <div class="flex items-center justify-between gap-2">
           <h3 id="commentsHeading" class="text-base sm:text-lg font-bold text-white">
             ความเห็นไพ่ใบที่ 1 (0)
           </h3>
+          <button type="button" onclick="loadPublicComments(true)" class="pill-control px-3 py-1 text-xs sm:text-sm font-semibold cursor-pointer shrink-0">รีเฟรช</button>
         </div>
 
         <div id="commentsList" class="space-y-2.5 max-h-72 overflow-y-auto pr-0.5"></div>
@@ -716,7 +717,7 @@
         <div class="pt-3 mt-1 border-t border-rose-400/30 space-y-2">
           <h3 class="text-sm sm:text-base font-bold text-rose-300">รีเซ็ตข้อมูล</h3>
           <p class="text-xs text-slate-300">ลบข้อมูลทั้งหมดใน database (ห้อง ไฟล์เก็บถาวร ความเห็นทุกโหมด และสถิติ) ย้อนกลับไม่ได้ ห้องที่กำลังเล่นอยู่จะถูกปิดทันที</p>
-          <button id="adminResetStartBtn" type="button" onclick="adminResetStart()" class="w-full px-4 py-2.5 rounded-xl font-bold text-sm text-white bg-rose-700/90 hover:bg-rose-600 cursor-pointer">🗑️ ลบข้อมูลทั้งหมด</button>
+          <button id="adminResetStartBtn" type="button" onclick="adminResetStart()" class="w-full px-4 py-2.5 rounded-xl font-bold text-sm text-white bg-rose-700/90 hover:bg-rose-600 cursor-pointer">🗑️ ลบข้อมูลทั้งหมดใน database</button>
           <div id="adminResetConfirm" class="hidden space-y-2 p-3 rounded-xl bg-rose-950/40 border border-rose-400/50">
             <p class="text-xs text-rose-100">พิมพ์คำว่า <b>RESET</b> เพื่อยืนยันการลบทั้งหมด</p>
             <input id="adminResetInput" type="text" autocomplete="off" autocapitalize="characters" spellcheck="false" oninput="adminResetInputChanged()" placeholder="RESET" class="w-full px-3 py-2 rounded-lg bg-[#1d1942] border border-[#5e56a3] text-white text-base outline-none" />
@@ -1522,6 +1523,7 @@
       renderCardFace(animate);
       renderCommentsForCard(card);
       switchView('card');
+      loadPublicComments(false);
     }
 
     function toggleCardExplanation() {
@@ -1678,15 +1680,56 @@
       return appState.mode === 'room' ? Number(appState.gameNo) || 1 : getSoloGameNo();
     }
 
-    // เกมใหม่ = รหัสรอบใหม่ ความเห็นของรอบก่อนไม่ถูกแสดงอีก แต่ข้อมูลยังเก็บไว้ใน database ครบ
+    // ความเห็นของไพ่ใบหนึ่ง = ทุกความเห็นใน database (ทุกเกม ทุกห้อง เล่นเดี่ยว ห้องที่จบแล้ว)
+    // + ความเห็นสดของห้องที่กำลังเล่น + ความเห็นของเครื่องนี้ที่ยังไม่ขึ้น database  (ตัดซ้ำด้วย id, ไม่แสดงที่ถูกซ่อน)
+    let publicCommentsState = { items: [], loadedAt: 0, loading: false, error: '' };
+
+    function refreshCommentsView() {
+      if (appState.view === 'card' && appState.currentCard) renderCommentsForCard(appState.currentCard);
+    }
+
+    async function loadPublicComments(force) {
+      if (publicCommentsState.loading) return;
+      if (!force && publicCommentsState.loadedAt && Date.now() - publicCommentsState.loadedAt < 20000) return;
+      publicCommentsState.loading = true;
+      refreshCommentsView();
+      const base = dbBase();
+      const get = (name) => adminFetchJson(base + name + '.json').then((v) => ({ ok: true, v }), () => ({ ok: false, v: null }));
+      const res = await Promise.all([get('rooms'), get('archive'), get('solo')]);
+      const failed = res.filter((r) => !r.ok).length;
+      if (failed < res.length) {
+        publicCommentsState.items = adminCollectDbComments(res[0].v || {}, res[1].v || {}, res[2].v || {});
+        publicCommentsState.loadedAt = Date.now();
+      }
+      publicCommentsState.error = failed > 0 ? 'โหลดความเห็นจากฐานข้อมูลไม่ครบ ลองกดรีเฟรช' : '';
+      publicCommentsState.loading = false;
+      refreshCommentsView();
+    }
+
     function getVisibleComments(cardId) {
-      const game = currentGameNo();
-      const source = appState.mode === 'room'
-        ? Object.values(appState.roomComments || {})
-        : getCommentsForCardId(cardId);
-      return source
-        .filter((c) => c && Number(c.cardId) === Number(cardId) && (Number(c.game) || 1) === game && c.hidden !== true)
-        .sort((x, y) => (x.at || x.createdAt || 0) - (y.at || y.createdAt || 0));
+      const cid = Number(cardId);
+      const inRoom = appState.mode === 'room' && !!appState.roomCode;
+      const map = new Map();
+      publicCommentsState.items.forEach((it) => {
+        if (it.cardId !== cid) return;
+        // ห้องที่กำลังเล่นอยู่ใช้ข้อมูลสดจาก polling แทน (กันความเห็นที่แอดมินเพิ่งลบกลับมาจากแคช)
+        if (inRoom && it.sources.some((src) => src.type === 'room' && src.code === appState.roomCode)) return;
+        const s0 = it.sources[0];
+        const tag = s0 && s0.type === 'solo' ? 'เล่นเดี่ยว' : 'ห้อง ' + ((s0 && s0.code) || '-');
+        map.set(it.id, { id: it.id, cm: it.comment, tag });
+      });
+      getCommentsForCardId(cid).forEach((cm) => {
+        if (cm && cm.id && !map.has(cm.id)) map.set(cm.id, { id: cm.id, cm, tag: 'เล่นเดี่ยว' });
+      });
+      if (inRoom) {
+        Object.values(appState.roomComments || {}).forEach((cm) => {
+          if (cm && cm.id && Number(cm.cardId) === cid) map.set(cm.id, { id: cm.id, cm, tag: 'ห้อง ' + appState.roomCode });
+        });
+      }
+      const time = (e) => Number(e.cm.at || e.cm.createdAt) || 0;
+      return Array.from(map.values())
+        .filter((e) => e.cm.hidden !== true)
+        .sort((x, y) => time(y) - time(x));
     }
 
     // ---------- ความเห็นโหมดเล่นเดี่ยว: เก็บใน Firebase ที่ /thats_life/solo/{clientId}/{commentId} ----------
@@ -1765,6 +1808,7 @@
         playTone(280, 0.1, 'sawtooth', 0.04);
         return;
       }
+      loadPublicComments(true);
       if (appState.adminUnlocked) {
         adminDbState = Object.assign({}, adminDbState, { loadedAt: 0 });
         refreshAdminOverviewStats();
@@ -1780,24 +1824,30 @@
       const list = getVisibleComments(card.id);
       if (heading) heading.textContent = `ความเห็นไพ่ใบที่ ${card.id} (${list.length})`;
 
-      const sig = card.id + ':' + list.map((c) => c.id).join(',');
+      const st = publicCommentsState;
+      const sig = card.id + ':' + (st.loading ? 'L' : '') + ':' + st.error + ':' + list.map((e) => e.id).join(',');
       if (container.dataset.sig === sig) return;
       container.dataset.sig = sig;
 
+      let statusHtml = '';
+      if (st.loading) statusHtml = '<p class="text-center text-xs text-slate-300 py-1">กำลังโหลดความเห็นจากฐานข้อมูล...</p>';
+      else if (st.error) statusHtml = '<p class="text-center text-xs text-rose-300 py-1">' + escapeHtml(st.error) + '</p>';
+
       if (list.length === 0) {
-        container.innerHTML = `<p class="text-center text-sm text-slate-200/85 py-3">ยังไม่มีความเห็นสำหรับไพ่ใบนี้ มาเป็นคนแรกเลย</p>`;
+        container.innerHTML = statusHtml + (st.loading ? '' : `<p class="text-center text-sm text-slate-200/85 py-3">ยังไม่มีความเห็นสำหรับไพ่ใบนี้ มาเป็นคนแรกเลย</p>`);
         return;
       }
-      container.innerHTML = list
-        .map(
-          (cm) => `
-          <div class="p-3 rounded-2xl bg-[#2b255c]/95 border border-[#5d55a1]">
-            <p class="text-xs sm:text-sm font-bold text-amber-200 break-words">${escapeHtml(cm.name || 'ผู้เล่น')}</p>
-            <p class="text-sm sm:text-base text-white leading-relaxed break-words">${escapeHtml(cm.text)}</p>
-          </div>`
-        )
+      container.innerHTML = statusHtml + list
+        .map((e) => `
+          <div class="p-3 rounded-2xl bg-[#2b255c]/95 border border-[#5d55a1] space-y-1.5">
+            <div class="flex items-center justify-between gap-2 flex-wrap text-xs">
+              <span class="font-bold text-amber-200 break-words">${escapeHtml(e.cm.name || 'ผู้เล่น')}</span>
+              <span class="text-slate-300">${escapeHtml(adminFormatTime(e.cm.at || e.cm.createdAt))} · ${escapeHtml(e.tag)}</span>
+            </div>
+            <p class="text-sm sm:text-base text-white leading-relaxed break-words whitespace-pre-wrap">${escapeHtml(e.cm.text)}</p>
+          </div>`)
         .join('');
-      container.scrollTop = container.scrollHeight;
+      container.scrollTop = 0;
     }
 
     // เก็บข้อมูลห้องที่จบแล้วไว้ (ไม่ลบทิ้ง)
@@ -2152,6 +2202,7 @@
         }
         targets.forEach((it) => adminSelectedIds.delete(it.id));
         const gone = new Set(dbTargets.map((it) => it.id));
+        publicCommentsState = Object.assign({}, publicCommentsState, { items: publicCommentsState.items.filter((it) => !gone.has(it.id)) });
         adminDbState = Object.assign({}, adminDbState, { items: adminDbState.items.filter((it) => !gone.has(it.id)) });
         adminModMessage = 'ok:ลบความเห็นของการ์ด ' + cardId + ' แล้ว ' + targets.length + ' รายการ';
         playTone(420, 0.06, 'triangle', 0.045);
@@ -2382,6 +2433,7 @@
         Object.keys(appState.commentsByCard || {}).forEach((k) => { appState.commentsByCard[k] = []; });
       } catch (err) {}
       adminDbState = { status: 'idle', items: [], loadedAt: 0, error: '' };
+      publicCommentsState = { items: [], loadedAt: 0, loading: false, error: '' };
       adminSelectedIds.clear();
       adminSelectedCardId = null;
       adminOverviewData = { stats: {}, error: '' };
