@@ -596,7 +596,7 @@
 
   <footer class="w-full text-center py-3 text-xs sm:text-sm text-slate-300/80">
     THAT'S Life โจทย์ชีวิต
-    <div class="w-full text-center pb-2 text-[10px] text-slate-400/60">เวอร์ชัน 29-11-2026 (e)</div>
+    <div class="w-full text-center pb-2 text-[10px] text-slate-400/60">เวอร์ชัน 29-11-2026 (g)</div>
   </footer>
 
   <!-- ==================== โมดัลกรอกรหัสแอดมิน (lpk2569) ==================== -->
@@ -677,6 +677,7 @@
       <!-- แท็บ 1: สถิติผู้ใช้งานและระบบ -->
       <div id="adminOverviewPanel" class="space-y-3.5">
         <h2 class="text-base sm:text-lg font-bold text-amber-200">สถิติผู้ใช้งาน</h2>
+        <p id="adminOverviewStatus" class="text-xs text-rose-300"></p>
         <div class="grid grid-cols-2 sm:grid-cols-3 gap-2.5 text-center">
           <div class="p-3 rounded-2xl bg-[#2b255c] border border-[#5e56a3]">
             <div id="statUniqueUsers" class="text-xl sm:text-2xl font-extrabold text-amber-200">0</div>
@@ -743,6 +744,8 @@
     // ถ้าเว้นว่างไว้ ห้องจะทำงานได้เฉพาะในเบราว์เซอร์เครื่องเดียวกัน (ใช้ทดสอบ)
     const FIREBASE_DB_URL = 'https://thats-life-41ff8-default-rtdb.asia-southeast1.firebasedatabase.app';
     const USE_REMOTE = !!FIREBASE_DB_URL;
+    // หมายเหตุ: COMMENTS / SOLO_GAME / STATS / KNOWN_USERS / SOLO_SYNCED เป็นคีย์เก่า ใช้เพื่อย้ายข้อมูลขึ้น database แล้วลบทิ้งเท่านั้น
+    // ปัจจุบันเก็บในเครื่องแค่ CLIENT_ID (รหัสประจำเครื่อง) และ SOUND (ตั้งค่าเสียง)
     const STORAGE_KEYS = {
       ROOMS: 'thats_life_rooms_v2',
       COMMENTS: 'thats_life_comments_v2',
@@ -751,7 +754,8 @@
       STATS: 'thats_life_stats_v2',
       CLIENT_ID: 'thats_life_client_id_v2',
       KNOWN_USERS: 'thats_life_known_users_v2',
-      SOUND: 'thats_life_sound_v2'
+      SOUND: 'thats_life_sound_v2',
+      SOLO_SYNCED: 'thats_life_solo_synced_v1'
     };
     const CHANNEL_NAME = 'thats_life_sync_channel_v2';
 
@@ -985,77 +989,43 @@
       isCardFlipped: false,
       commentSort: 'latest',
       commentsByCard: {},
-      stats: Object.assign({}, defaultStats, safeReadStorage(STORAGE_KEYS.STATS) || {})
+      soloGameNo: Date.now(),
+      stats: Object.assign({}, defaultStats)
     };
 
+    // ความเห็นโหมดเล่นเดี่ยวเก็บใน database เท่านั้น ตัวแปรนี้เก็บเฉพาะของเกมรอบปัจจุบันในหน่วยความจำ (ไว้แสดงผล)
     function loadCommentsMap() {
-      const raw = safeReadStorage(STORAGE_KEYS.COMMENTS);
       const map = {};
-      for (let i = 1; i <= LIFE_CARDS.length; i++) {
-        const key = 'card_' + i;
-        map[key] = Array.isArray(raw && raw[key]) ? raw[key] : [];
-      }
+      for (let i = 1; i <= LIFE_CARDS.length; i++) map['card_' + i] = [];
       return map;
     }
 
-    function saveCommentsMap() {
-      safeWriteStorage(STORAGE_KEYS.COMMENTS, appState.commentsByCard);
-      broadcastSync({ type: 'comments_updated', commentsByCard: appState.commentsByCard });
+    function dbBase() {
+      return FIREBASE_DB_URL.replace(/\/$/, '') + '/thats_life/';
     }
 
-    function mergeCommentsMaps(localMap, incomingMap) {
-      const result = {};
-      for (let i = 1; i <= LIFE_CARDS.length; i++) {
-        const key = 'card_' + i;
-        const a = Array.isArray(localMap[key]) ? localMap[key] : [];
-        const b = Array.isArray(incomingMap && incomingMap[key]) ? incomingMap[key] : [];
-        const seen = new Map();
-        a.concat(b).forEach((item) => {
-          if (item && item.id) {
-            seen.set(item.id, item);
-          }
-        });
-        result[key] = Array.from(seen.values());
-      }
-      return result;
-    }
-
+    // บันทึกผู้ใช้ (นับจำนวนผู้ใช้ไม่ซ้ำ) ที่ /thats_life/users/{clientId}
     function registerUniqueVisitor(clientId) {
+      if (!USE_REMOTE || !clientId) return;
       try {
-        let users = safeReadStorage(STORAGE_KEYS.KNOWN_USERS);
-        if (!Array.isArray(users)) {
-          users = [];
-        }
-        if (clientId && !users.includes(clientId)) {
-          users.push(clientId);
-          safeWriteStorage(STORAGE_KEYS.KNOWN_USERS, users);
-        }
-        return users.length;
-      } catch (err) {
-        return 1;
-      }
+        fetchT(dbBase() + 'users/' + encodeURIComponent(clientId) + '.json', {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ lastSeen: { '.sv': 'timestamp' } })
+        }).catch(() => {});
+      } catch (err) {}
     }
 
-    function getUniqueUserCount() {
-      try {
-        const users = safeReadStorage(STORAGE_KEYS.KNOWN_USERS);
-        if (Array.isArray(users) && users.length > 0) {
-          return users.length;
-        }
-        return appState.stats && Number(appState.stats.visits) > 0 ? 1 : 0;
-      } catch (err) {
-        return 1;
-      }
-    }
-
+    // นับสถิติรวมที่ /thats_life/stats/{field} ด้วยตัวนับบวกค่าฝั่งเซิร์ฟเวอร์ (หลายเครื่องนับพร้อมกันได้ไม่ทับกัน)
     function recordStat(field) {
       try {
-        if (!appState.stats || typeof appState.stats !== 'object') {
-          appState.stats = Object.assign({}, defaultStats);
-        }
         appState.stats[field] = (Number(appState.stats[field]) || 0) + 1;
-        safeWriteStorage(STORAGE_KEYS.STATS, appState.stats);
-        broadcastSync({ type: 'stats_updated', stats: appState.stats });
+        if (!USE_REMOTE) return;
+        fetchT(dbBase() + 'stats/' + encodeURIComponent(field) + '.json', {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ '.sv': { increment: 1 } })
+        }).catch(() => {});
       } catch (err) {}
     }
 
@@ -1541,7 +1511,7 @@
       appState.drawnIds = [];
       appState.gameFinished = false;
       lastSoloFirstId = appState.deckQueue[0].id;
-      safeWriteStorage(STORAGE_KEYS.SOLO_GAME, getSoloGameNo() + 1);
+      appState.soloGameNo = Date.now(); // รหัสรอบเกมเล่นเดี่ยว (ไม่ซ้ำกัน)
       recordStat('soloStarts');
       playTone(640, 0.08, 'triangle', 0.05);
       renderDeckBack();
@@ -1808,14 +1778,14 @@
     const pendingComments = {};
 
     function getSoloGameNo() {
-      return Number(safeReadStorage(STORAGE_KEYS.SOLO_GAME)) || 1;
+      return Number(appState.soloGameNo) || 1;
     }
 
     function currentGameNo() {
       return appState.mode === 'room' ? Number(appState.gameNo) || 1 : getSoloGameNo();
     }
 
-    // เกมใหม่ = เลขเกมเพิ่ม ความเห็นเก่าไม่ถูกแสดงอีก แต่ข้อมูลยังเก็บไว้ครบ
+    // เกมใหม่ = รหัสรอบใหม่ ความเห็นของรอบก่อนไม่ถูกแสดงอีก แต่ข้อมูลยังเก็บไว้ใน database ครบ
     function getVisibleComments(cardId) {
       const game = currentGameNo();
       const source = appState.mode === 'room'
@@ -1824,6 +1794,97 @@
       return source
         .filter((c) => c && Number(c.cardId) === Number(cardId) && (Number(c.game) || 1) === game && c.hidden !== true)
         .sort((x, y) => (x.at || x.createdAt || 0) - (y.at || y.createdAt || 0));
+    }
+
+    // ---------- ความเห็นโหมดเล่นเดี่ยว: เก็บใน Firebase ที่ /thats_life/solo/{clientId}/{commentId} ----------
+    function soloPathUrl(path) {
+      return dbBase() + 'solo/' + String(path).split('/').map(encodeURIComponent).join('/') + '.json';
+    }
+
+    function buildSoloPayload(cm, cardId) {
+      const payload = {
+        id: cm.id,
+        cardId: Number(cardId),
+        name: cm.name || 'ผู้เล่น',
+        text: cm.text,
+        at: cm.at || cm.createdAt || Date.now(),
+        game: cm.game || 1,
+        clientId: appState.clientId || getClientId()
+      };
+      if (cm.hidden === true) payload.hidden = true;
+      return payload;
+    }
+
+    async function soloSaveComment(cm) {
+      if (!USE_REMOTE) return true;
+      try {
+        const payload = buildSoloPayload(cm, cm.cardId);
+        const res = await fetchT(soloPathUrl(payload.clientId + '/' + cm.id), {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload)
+        });
+        return !!res.ok;
+      } catch (err) {
+        return false;
+      }
+    }
+
+    // ย้ายข้อมูลเก่าใน localStorage ขึ้น database แล้วลบทิ้ง (ทำครั้งเดียวต่อเครื่อง; ถ้าล้มเหลวจะลองใหม่ครั้งหน้า)
+    async function migrateLegacyLocalData() {
+      if (!USE_REMOTE) return;
+      const legacyKeys = [STORAGE_KEYS.COMMENTS, STORAGE_KEYS.SOLO_GAME, STORAGE_KEYS.STATS, STORAGE_KEYS.KNOWN_USERS, STORAGE_KEYS.SOLO_SYNCED];
+      let ls;
+      try {
+        ls = window.localStorage;
+        if (!legacyKeys.some((k) => ls.getItem(k) !== null)) return;
+      } catch (err) {
+        return;
+      }
+      try {
+        const clientId = getClientId();
+        const syncedRaw = safeReadStorage(STORAGE_KEYS.SOLO_SYNCED);
+        const synced = new Set(Array.isArray(syncedRaw) ? syncedRaw : []);
+
+        // 1) ความเห็นเล่นเดี่ยวที่ยังไม่เคยขึ้น database
+        const comments = safeReadStorage(STORAGE_KEYS.COMMENTS) || {};
+        for (let i = 1; i <= LIFE_CARDS.length; i++) {
+          const list = Array.isArray(comments['card_' + i]) ? comments['card_' + i] : [];
+          for (const cm of list) {
+            if (!cm || !cm.id || !cm.text || synced.has(cm.id)) continue;
+            const payload = buildSoloPayload(cm, i);
+            payload.clientId = clientId;
+            const res = await fetchT(soloPathUrl(clientId + '/' + cm.id), {
+              method: 'PUT',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify(payload)
+            });
+            if (!res.ok) throw new Error('upload failed');
+          }
+        }
+
+        // 2) สถิติเก่าในเครื่อง: บวกเข้าตัวนับรวมทีละฟิลด์ แล้วลบฟิลด์ที่ย้ายแล้วทันที (กันนับซ้ำถ้าล้มกลางทาง)
+        const st = safeReadStorage(STORAGE_KEYS.STATS);
+        if (st && typeof st === 'object') {
+          for (const field of Object.keys(defaultStats)) {
+            const n = Number(st[field]) || 0;
+            if (n > 0) {
+              const res = await fetchT(dbBase() + 'stats/' + field + '.json', {
+                method: 'PUT',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ '.sv': { increment: n } })
+              });
+              if (!res.ok) throw new Error('stats failed');
+            }
+            delete st[field];
+            safeWriteStorage(STORAGE_KEYS.STATS, st);
+          }
+        }
+
+        legacyKeys.forEach((k) => { try { ls.removeItem(k); } catch (e) {} });
+      } catch (err) {
+        // ลองใหม่ครั้งหน้า ข้อมูลเดิมยังอยู่ในเครื่อง
+      }
     }
 
     async function submitCardComment() {
@@ -1854,13 +1915,23 @@
         return;
       }
 
-      const key = 'card_' + Number(card.id);
+      // เล่นเดี่ยว: บันทึกลง database (ในเครื่องเก็บแค่ในหน่วยความจำของเกมรอบนี้เพื่อแสดงผล)
+      const entry = Object.assign({ hidden: false, createdAt: cm.at }, cm);
       const list = getCommentsForCardId(card.id);
-      list.push(Object.assign({ likes: 0, hidden: false, createdAt: cm.at, replies: [] }, cm));
-      appState.commentsByCard[key] = list;
-      saveCommentsMap();
+      list.push(entry);
       renderCommentsForCard(card);
+      const saved = await soloSaveComment(cm);
+      if (!saved) {
+        const idx = list.indexOf(entry);
+        if (idx >= 0) list.splice(idx, 1);
+        if (textarea && !textarea.value) textarea.value = text;
+        renderCommentsForCard(card);
+        showNotice('ส่งความเห็นไม่สำเร็จ ตรวจสอบอินเทอร์เน็ตแล้วลองใหม่อีกครั้ง');
+        playTone(280, 0.1, 'sawtooth', 0.04);
+        return;
+      }
       if (appState.adminUnlocked) {
+        adminDbState = Object.assign({}, adminDbState, { loadedAt: 0 });
         refreshAdminOverviewStats();
         if (activeAdminTab === 'moderation') renderAdminModerationList();
       }
@@ -1975,49 +2046,56 @@
       if (activeAdminTab === 'moderation') {
         adminLoadModeration(false);
       } else {
-        refreshAdminOverviewStats();
+        adminLoadOverview();
       }
     }
 
-    function getCommentSummaryCounts() {
-      let total = 0;
-      let hiddenCount = 0;
-      let visibleCount = 0;
+    let adminOverviewData = { stats: null, users: null, error: '' };
 
-      for (let i = 1; i <= LIFE_CARDS.length; i++) {
-        const list = appState.commentsByCard['card_' + i];
-        if (!Array.isArray(list)) continue;
-        list.forEach((cm) => {
-          if (!cm) return;
-          total += 1;
-          if (cm.hidden === true) {
-            hiddenCount += 1;
-          } else {
-            visibleCount += 1;
-          }
-        });
-      }
-
-      return { total, visibleCount, hiddenCount };
-    }
-
+    // แสดงสถิติจากข้อมูลที่โหลดมาจาก database (stats, users และความเห็นทั้งหมด)
     function refreshAdminOverviewStats() {
-      const s = appState.stats || defaultStats;
-      const counts = getCommentSummaryCounts();
+      const d = adminOverviewData;
+      const s = Object.assign({}, defaultStats, d.stats || {});
+      const items = adminGetAllItems();
+      const hiddenCount = items.filter((it) => it.comment && it.comment.hidden === true).length;
       const setNum = (id, val) => {
         const el = document.getElementById(id);
         if (el) el.textContent = String(Number(val) || 0);
       };
 
-      setNum('statUniqueUsers', getUniqueUserCount());
+      setNum('statUniqueUsers', d.users ? Object.keys(d.users).length : 0);
       setNum('statVisits', s.visits);
       setNum('statSoloStarts', s.soloStarts);
       setNum('statRoomsCreated', s.roomsCreated);
       setNum('statRoomsJoined', s.roomsJoined);
       setNum('statCardsDrawn', s.cardsDrawn);
-      setNum('statCommentsTotal', counts.total);
-      setNum('statCommentsVisible', counts.visibleCount);
-      setNum('statCommentsHidden', counts.hiddenCount);
+      setNum('statCommentsTotal', items.length);
+      setNum('statCommentsVisible', items.length - hiddenCount);
+      setNum('statCommentsHidden', hiddenCount);
+
+      const st = document.getElementById('adminOverviewStatus');
+      if (st) {
+        st.textContent = d.error
+          ? 'โหลดสถิติจากฐานข้อมูลไม่สำเร็จ (' + d.error + ') ตรวจสอบ Firebase Rules ของ stats และ users'
+          : '';
+      }
+    }
+
+    async function adminLoadOverview() {
+      refreshAdminOverviewStats();
+      if (!USE_REMOTE) return;
+      try {
+        const base = dbBase();
+        const res = await Promise.all([
+          adminFetchJson(base + 'stats.json'),
+          adminFetchJson(base + 'users.json?shallow=true'),
+          adminLoadModeration(false)
+        ]);
+        adminOverviewData = { stats: res[0] || {}, users: res[1] || {}, error: '' };
+      } catch (err) {
+        adminOverviewData = Object.assign({}, adminOverviewData, { error: String((err && err.message) || err) });
+      }
+      refreshAdminOverviewStats();
     }
 
     function adminCommentKey(cardId, commentId) {
@@ -2049,7 +2127,7 @@
       }
     }
 
-    function adminCollectDbComments(roomsMap, archiveMap) {
+    function adminCollectDbComments(roomsMap, archiveMap, soloMap) {
       const byId = new Map();
       const add = (cm, src) => {
         if (!cm || typeof cm !== 'object' || !cm.id) return;
@@ -2072,6 +2150,12 @@
           add(cm, { type: 'archive', key, code: (a && a.code) || String(key).split('-')[0] })
         );
       });
+      Object.keys(soloMap || {}).forEach((k) => {
+        const v = soloMap[k];
+        if (!v || typeof v !== 'object') return;
+        if (v.id && v.text !== undefined) add(v, { type: 'solo', path: k }); // รูปแบบเก่า solo/{id}
+        else Object.keys(v).forEach((id) => add(v[id], { type: 'solo', path: k + '/' + id })); // solo/{clientId}/{id}
+      });
       return Array.from(byId.values());
     }
 
@@ -2084,19 +2168,24 @@
       try {
         let rooms;
         let archive;
+        let solo = {};
+        let soloError = '';
         if (USE_REMOTE) {
           const base = FIREBASE_DB_URL.replace(/\/$/, '') + '/thats_life/';
           const res = await Promise.all([
             adminFetchJson(base + 'rooms.json'),
-            adminFetchJson(base + 'archive.json')
+            adminFetchJson(base + 'archive.json'),
+            adminFetchJson(base + 'solo.json').then((v) => ({ ok: true, v }), (e) => ({ ok: false, e }))
           ]);
           rooms = res[0];
           archive = res[1];
+          if (res[2].ok) solo = res[2].v || {};
+          else soloError = String((res[2].e && res[2].e.message) || res[2].e);
         } else {
           rooms = getLocalRoomsMap();
           archive = safeReadStorage(STORAGE_KEYS.ARCHIVE) || {};
         }
-        adminDbState = { status: 'ok', items: adminCollectDbComments(rooms, archive), loadedAt: Date.now(), error: '' };
+        adminDbState = { status: 'ok', items: adminCollectDbComments(rooms, archive, solo), loadedAt: Date.now(), error: '', soloError };
       } catch (err) {
         adminDbState = Object.assign({}, adminDbState, { status: 'error', error: String((err && err.message) || err) });
       }
@@ -2172,7 +2261,9 @@
       // จัดกลุ่มตามห้อง/ไฟล์เก็บถาวร แล้ว PATCH ทีละที่ (ใช้ระดับเดียวกับที่แอปเขียนอยู่แล้ว)
       const roomUpdates = {};
       const archiveUpdates = {};
+      const soloPaths = [];
       targets.forEach((it) => it.sources.forEach((s) => {
+        if (s.type === 'solo') soloPaths.push(s.path);
         if (s.type === 'room') {
           (roomUpdates[s.code] = roomUpdates[s.code] || {})['comments/' + it.id] = null;
         } else if (s.type === 'archive') {
@@ -2201,6 +2292,9 @@
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify(job[1])
           });
+        }
+        for (let i = 0; i < soloPaths.length; i += 10) {
+          await Promise.all(soloPaths.slice(i, i + 10).map((p) => adminFetchJson(soloPathUrl(p), { method: 'DELETE' })));
         }
         return true;
       } catch (err) {
@@ -2238,13 +2332,13 @@
       if (dbTargets.length > 0) ok = await adminDeleteFromDb(dbTargets);
 
       if (ok) {
-        if (localTargets.length > 0) {
+        {
+          // ลบสำเนาในเครื่องนี้ด้วย (ความเห็นเล่นเดี่ยวที่อัปโหลดแล้วยังมีสำเนาใน localStorage)
           const key = 'card_' + cardId;
-          const ids = new Set(localTargets.map((it) => it.id));
+          const ids = new Set(targets.map((it) => it.id));
           const list = Array.isArray(appState.commentsByCard[key]) ? appState.commentsByCard[key] : [];
-          appState.commentsByCard[key] = list.filter((cm) => !cm || !ids.has(cm.id));
-          saveCommentsMap();
-          broadcastSync({ type: 'comments_deleted', keys: localTargets.map((it) => adminCommentKey(cardId, it.id)) });
+          const kept = list.filter((cm) => !cm || !ids.has(cm.id));
+          if (kept.length !== list.length) appState.commentsByCard[key] = kept;
         }
         targets.forEach((it) => adminSelectedIds.delete(it.id));
         const gone = new Set(dbTargets.map((it) => it.id));
@@ -2278,6 +2372,10 @@
           ') ตรวจสอบอินเทอร์เน็ตหรือ Firebase Rules แล้วกด "รีเฟรช"</p>';
       } else if (st.status === 'ok') {
         statusHtml = '<p class="text-xs text-slate-300">โหลดข้อมูลล่าสุดเมื่อ ' + escapeHtml(adminFormatTime(st.loadedAt)) + '</p>';
+        if (st.soloError) {
+          statusHtml += '<p class="text-xs text-amber-200">อ่านความเห็นโหมดเล่นเดี่ยวจากฐานข้อมูลไม่ได้ (' + escapeHtml(st.soloError) +
+            ') ตรวจสอบว่าเพิ่ม Rules ของ "solo" แล้ว</p>';
+        }
       }
 
       let msgHtml = '';
@@ -2331,10 +2429,10 @@
             const cm = it.comment;
             let tag;
             if (it.local) {
-              tag = 'เล่นเดี่ยว · เครื่องนี้';
+              tag = 'เล่นเดี่ยว';
             } else {
               const s0 = it.sources[0];
-              tag = 'ห้อง ' + ((s0 && s0.code) || '-');
+              tag = (s0 && s0.type === 'solo') ? 'เล่นเดี่ยว' : 'ห้อง ' + ((s0 && s0.code) || '-');
             }
             if (cm.hidden === true) tag += ' · ถูกซ่อน';
             const checked = adminSelectedIds.has(it.id);
@@ -2417,37 +2515,8 @@
           bcChannel.onmessage = (event) => {
             const msg = event && event.data;
             if (!msg || typeof msg !== 'object') return;
-            if (msg.type === 'comments_updated' && msg.commentsByCard) {
-              appState.commentsByCard = mergeCommentsMaps(appState.commentsByCard, msg.commentsByCard);
-              safeWriteStorage(STORAGE_KEYS.COMMENTS, appState.commentsByCard);
-              if (appState.view === 'card' && appState.currentCard) {
-                renderCommentsForCard(appState.currentCard);
-              }
-              if (appState.adminUnlocked) {
-                refreshAdminOverviewStats();
-                if (activeAdminTab === 'moderation') renderAdminModerationList();
-              }
-            } else if (msg.type === 'comments_deleted' && Array.isArray(msg.keys)) {
-              for (let i = 1; i <= LIFE_CARDS.length; i++) {
-                const key = 'card_' + i;
-                const list = Array.isArray(appState.commentsByCard[key]) ? appState.commentsByCard[key] : [];
-                appState.commentsByCard[key] = list.filter(
-                  (comment) => !comment || !msg.keys.includes(adminCommentKey(i, comment.id))
-                );
-              }
-              safeWriteStorage(STORAGE_KEYS.COMMENTS, appState.commentsByCard);
-              if (appState.view === 'card' && appState.currentCard) {
-                renderCommentsForCard(appState.currentCard);
-              }
-              if (appState.adminUnlocked) {
-                refreshAdminOverviewStats();
-                if (activeAdminTab === 'moderation') renderAdminModerationList();
-              }
-            } else if (msg.type === 'room_updated' && msg.code === appState.roomCode) {
+            if (msg.type === 'room_updated' && msg.code === appState.roomCode) {
               syncRoomNow();
-            } else if (msg.type === 'stats_updated' && msg.stats) {
-              appState.stats = Object.assign({}, defaultStats, msg.stats);
-              if (appState.adminUnlocked) refreshAdminOverviewStats();
             }
           };
         }
@@ -2456,20 +2525,8 @@
       try {
         window.addEventListener('storage', (ev) => {
           if (!ev || !ev.key) return;
-          if (ev.key === STORAGE_KEYS.COMMENTS) {
-            appState.commentsByCard = mergeCommentsMaps(appState.commentsByCard, loadCommentsMap());
-            if (appState.view === 'card' && appState.currentCard) {
-              renderCommentsForCard(appState.currentCard);
-            }
-            if (appState.adminUnlocked) {
-              refreshAdminOverviewStats();
-              if (activeAdminTab === 'moderation') renderAdminModerationList();
-            }
-          } else if (ev.key === STORAGE_KEYS.ROOMS && appState.roomCode) {
+          if (ev.key === STORAGE_KEYS.ROOMS && appState.roomCode) {
             syncRoomNow();
-          } else if (ev.key === STORAGE_KEYS.STATS) {
-            appState.stats = Object.assign({}, defaultStats, safeReadStorage(STORAGE_KEYS.STATS) || {});
-            if (appState.adminUnlocked) refreshAdminOverviewStats();
           }
         });
       } catch (err) {}
@@ -2480,6 +2537,7 @@
         appState.commentsByCard = loadCommentsMap();
         updateSoundButtonUI();
         initSyncListeners();
+        migrateLegacyLocalData();
         registerUniqueVisitor(appState.clientId);
         recordStat('visits');
         switchView('home');
